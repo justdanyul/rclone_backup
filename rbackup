@@ -1,0 +1,466 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml>=6"]
+# ///
+"""rbackup: run rclone backups described by a YAML config.
+
+    rbackup [-c CONFIG] run      [SET ...] [rclone flags] [-- rclone flags]
+    rbackup [-c CONFIG] plan     [SET ...] [rclone flags]
+    rbackup [-c CONFIG] validate [SET ...]
+    rbackup [-c CONFIG] list
+
+See README.md for the config format.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+DEFAULT_CONFIG = "~/.config/rbackup/config.yaml"
+DEFAULT_DATE_FORMAT = "%Y-%m-%d"
+MODES = ("copy", "sync")
+
+TOP_KEYS = {"version", "defaults", "sets"}
+DEFAULT_KEYS = {"mode", "date_format", "flags", "filter_file", "excludes"}
+SET_KEYS = {
+    "description", "enabled", "source", "dest", "dests", "mode", "backup_dir",
+    "filter_file", "default_filters", "excludes", "flags", "flags_extra", "items",
+}
+DEST_KEYS = {"remote", "name", "flags_extra"}
+ITEM_KEYS = {"path", "dest", "mode", "excludes", "filter_file", "default_filters", "flags_extra"}
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass
+class Job:
+    set_name: str
+    dest_name: str
+    item_label: str
+    src: str
+    dst: str
+    command: List[str]
+    problems: List[str] = field(default_factory=list)
+
+    @property
+    def title(self) -> str:
+        return f"{self.set_name} / {self.item_label} -> {self.dest_name}"
+
+
+# --------------------------------------------------------------------------- helpers
+
+def check_keys(d: Any, allowed: set, where: str) -> Dict[str, Any]:
+    if not isinstance(d, dict):
+        raise ConfigError(f"{where}: expected a mapping, got {type(d).__name__}")
+    unknown = sorted(set(d) - allowed)
+    if unknown:
+        raise ConfigError(
+            f"{where}: unknown key(s) {', '.join(unknown)} "
+            f"(allowed: {', '.join(sorted(allowed))})"
+        )
+    return d
+
+
+def str_list(value: Any, where: str) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return list(value)
+    raise ConfigError(f"{where}: expected a string or a list of strings")
+
+
+def req_str(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where}: expected a non-empty string")
+    return value
+
+
+def expand_local(p: str) -> str:
+    return os.path.expandvars(os.path.expanduser(p))
+
+
+def is_remote(p: str) -> bool:
+    """True for rclone remote paths like 'nas:/x' or 'crypt-photo:'."""
+    if p.startswith(("/", "~", ".", "$")):
+        return False
+    head, sep, _ = p.partition(":")
+    return bool(sep) and "/" not in head
+
+
+def expand_dest(p: str) -> str:
+    return os.path.expandvars(p) if is_remote(p) else os.path.abspath(expand_local(p))
+
+
+def join(base: str, sub: str) -> str:
+    if not sub:
+        return base
+    if base.endswith((":", "/")):
+        return base + sub
+    return base + "/" + sub
+
+
+def split_location(p: str) -> Tuple[Optional[str], str]:
+    """('remote', '/path') for remotes, (None, '/abs/path') for local paths."""
+    if is_remote(p):
+        name, _, path = p.partition(":")
+        return name, posixpath.normpath(path) if path else ""
+    return None, os.path.normpath(p)
+
+
+def overlaps(a: str, b: str) -> bool:
+    ra, pa = split_location(a)
+    rb, pb = split_location(b)
+    if ra != rb:
+        return False
+    if pa in ("", ".") or pb in ("", "."):
+        return True
+    pa, pb = pa.rstrip("/"), pb.rstrip("/")
+    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
+def fill_placeholders(text: str, values: Dict[str, str], where: str) -> str:
+    for key, val in values.items():
+        text = text.replace("{" + key + "}", val)
+    left = re.findall(r"\{[A-Za-z_]+\}", text)
+    if left:
+        raise ConfigError(
+            f"{where}: unknown placeholder(s) {', '.join(left)} "
+            f"(available: {', '.join('{' + k + '}' for k in values)})"
+        )
+    return text
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path: str) -> Dict[str, Any]:
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        raise ConfigError(f"config file not found: {path}")
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{path}: invalid YAML: {e}")
+    check_keys(data, TOP_KEYS, "config")
+    if data.get("version", 1) != 1:
+        raise ConfigError(f"config: unsupported version {data.get('version')!r} (expected 1)")
+    check_keys(data.get("defaults") or {}, DEFAULT_KEYS, "defaults")
+    sets = data.get("sets")
+    if not isinstance(sets, dict) or not sets:
+        raise ConfigError("config: 'sets' must be a non-empty mapping")
+    for name, s in sets.items():
+        check_keys(s, SET_KEYS, f"sets.{name}")
+    return data
+
+
+def resolve_filter_file(p: str, config_dir: str, where: str) -> str:
+    p = expand_local(p)
+    if not os.path.isabs(p):
+        p = os.path.join(config_dir, p)
+    p = os.path.normpath(p)
+    if not os.path.isfile(p):
+        raise ConfigError(f"{where}: filter file not found: {p}")
+    return p
+
+
+def parse_dests(s: Dict[str, Any], where: str) -> List[Dict[str, Any]]:
+    if ("dest" in s) == ("dests" in s):
+        raise ConfigError(f"{where}: give exactly one of 'dest' or 'dests'")
+    raw = [s["dest"]] if "dest" in s else s["dests"]
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{where}.dests: expected a non-empty list")
+    out = []
+    for i, d in enumerate(raw):
+        w = f"{where}.dests[{i}]" if "dests" in s else f"{where}.dest"
+        if isinstance(d, str):
+            d = {"remote": d}
+        check_keys(d, DEST_KEYS, w)
+        remote = expand_dest(req_str(d.get("remote"), f"{w}.remote"))
+        out.append({
+            "remote": remote,
+            "name": d.get("name") or remote,
+            "flags_extra": str_list(d.get("flags_extra"), f"{w}.flags_extra"),
+        })
+    return out
+
+
+def parse_items(s: Dict[str, Any], source: str, where: str) -> List[Dict[str, Any]]:
+    raw = s.get("items")
+    if raw is None:
+        return [{"path": "", "src": source, "dest": "", "label": "(whole source)", "opts": {}}]
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{where}.items: expected a non-empty list (or leave it out to back up the whole source)")
+    out = []
+    for i, it in enumerate(raw):
+        w = f"{where}.items[{i}]"
+        if isinstance(it, str):
+            it = {"path": it}
+        check_keys(it, ITEM_KEYS, w)
+        path = req_str(it.get("path"), f"{w}.path")
+        expanded = expand_local(path)
+        if os.path.isabs(expanded):
+            src, default_dest = os.path.normpath(expanded), os.path.basename(expanded.rstrip("/"))
+        else:
+            rel = posixpath.normpath(path)
+            if rel.startswith(".."):
+                raise ConfigError(f"{w}.path: must not leave the set's source ({path})")
+            src, default_dest = os.path.join(source, rel), rel
+        dest = it.get("dest", default_dest)
+        if not isinstance(dest, str):
+            raise ConfigError(f"{w}.dest: expected a string")
+        dest = "" if dest in ("", ".") else posixpath.normpath(dest).lstrip("/")
+        out.append({"path": path, "src": src, "dest": dest, "label": path, "opts": it})
+    return out
+
+
+def build_jobs(cfg: Dict[str, Any], config_dir: str, selected: List[str],
+               extra: List[str], now: datetime.datetime) -> List[Job]:
+    defaults = cfg.get("defaults") or {}
+    sets = cfg["sets"]
+
+    unknown = [n for n in selected if n not in sets]
+    if unknown:
+        raise ConfigError(f"unknown set(s): {', '.join(unknown)} (have: {', '.join(sets)})")
+
+    date_format = defaults.get("date_format", DEFAULT_DATE_FORMAT)
+    try:
+        date_str = now.strftime(req_str(date_format, "defaults.date_format"))
+    except ValueError as e:
+        raise ConfigError(f"defaults.date_format: {e}")
+
+    default_mode = defaults.get("mode", "copy")
+    default_flags = str_list(defaults.get("flags"), "defaults.flags")
+    default_excludes = str_list(defaults.get("excludes"), "defaults.excludes")
+    default_filter = defaults.get("filter_file")
+    default_filter = (resolve_filter_file(default_filter, config_dir, "defaults.filter_file")
+                      if default_filter else None)
+
+    jobs: List[Job] = []
+    for set_name, s in sets.items():
+        where = f"sets.{set_name}"
+        if selected and set_name not in selected:
+            continue
+        if not selected and s.get("enabled", True) is False:
+            continue
+
+        if "source" in s and s["source"] is None:
+            raise ConfigError(f"{where}.source: is empty (YAML reads a bare ~ as null: write \"~\" in quotes)")
+        source = os.path.abspath(expand_local(req_str(s.get("source"), f"{where}.source")))
+        if is_remote(s["source"]):
+            raise ConfigError(f"{where}.source: must be a local path")
+        dests = parse_dests(s, where)
+        items = parse_items(s, source, where)
+
+        set_mode = s.get("mode", default_mode)
+        if set_mode not in MODES:
+            raise ConfigError(f"{where}.mode: must be one of {', '.join(MODES)}, got {set_mode!r}")
+        set_flags = str_list(s["flags"], f"{where}.flags") if "flags" in s else default_flags
+        set_flags = set_flags + str_list(s.get("flags_extra"), f"{where}.flags_extra")
+        set_excludes = str_list(s.get("excludes"), f"{where}.excludes")
+        set_filter = s.get("filter_file")
+        set_filter = resolve_filter_file(set_filter, config_dir, f"{where}.filter_file") if set_filter else None
+
+        backup_dir_raw = s.get("backup_dir")
+        if backup_dir_raw is not None:
+            backup_dir_raw = fill_placeholders(
+                req_str(backup_dir_raw, f"{where}.backup_dir"),
+                {"date": date_str, "set": set_name}, f"{where}.backup_dir",
+            )
+
+        # Two items going to the same place would fight each other under sync.
+        dest_paths = [i["dest"] for i in items]
+        for a in range(len(items)):
+            for b in range(a + 1, len(items)):
+                da, db = dest_paths[a] or ".", dest_paths[b] or "."
+                if overlaps("x:" + da, "x:" + db):
+                    modes = {items[a]["opts"].get("mode", set_mode), items[b]["opts"].get("mode", set_mode)}
+                    if "sync" in modes:
+                        raise ConfigError(
+                            f"{where}: items '{items[a]['label']}' and '{items[b]['label']}' "
+                            f"have overlapping destinations, which is unsafe with sync"
+                        )
+
+        for d in dests:
+            for item in items:
+                opts = item["opts"]
+                w = f"{where}.items[{item['label']}]"
+                mode = opts.get("mode", set_mode)
+                if mode not in MODES:
+                    raise ConfigError(f"{w}: mode must be one of {', '.join(MODES)}, got {mode!r}")
+
+                use_defaults = opts.get("default_filters", s.get("default_filters", True))
+                if not isinstance(use_defaults, bool):
+                    raise ConfigError(f"{w}: default_filters must be true or false")
+
+                # Most specific first: rclone filter rules are first-match-wins.
+                excludes = str_list(opts.get("excludes"), f"{w}.excludes") + set_excludes
+                filter_files = []
+                if opts.get("filter_file"):
+                    filter_files.append(resolve_filter_file(opts["filter_file"], config_dir, f"{w}.filter_file"))
+                if set_filter:
+                    filter_files.append(set_filter)
+                if use_defaults:
+                    excludes += default_excludes
+                    if default_filter:
+                        filter_files.append(default_filter)
+
+                dst = join(d["remote"], item["dest"])
+                src = item["src"]
+                problems = []
+                is_file = os.path.isfile(src)
+                if not os.path.exists(src):
+                    problems.append(f"source not found: {src}")
+
+                verb = "copyto" if is_file else mode
+                cmd = ["rclone", verb, src, dst]
+                cmd += set_flags + d["flags_extra"] + str_list(opts.get("flags_extra"), f"{w}.flags_extra")
+                # rclone refuses filters on a single-file transfer, and a file
+                # listed by name is wanted anyway, so filters apply to dirs only.
+                if not is_file:
+                    for e in excludes:
+                        cmd += ["--filter", f"- {e}"]
+                    for ff in filter_files:
+                        cmd += ["--filter-from", ff]
+
+                if backup_dir_raw is not None:
+                    bd_base = backup_dir_raw
+                    if not is_remote(bd_base) and not os.path.isabs(expand_local(bd_base)):
+                        bd_base = join(d["remote"], bd_base)  # relative: inside this destination
+                    elif not is_remote(bd_base):
+                        bd_base = os.path.abspath(expand_local(bd_base))
+                    bd = join(bd_base, item["dest"]) if not is_file else bd_base
+                    if split_location(bd)[0] != split_location(dst)[0]:
+                        raise ConfigError(f"{where}.backup_dir: {bd} must be on the same remote as {dst}")
+                    if overlaps(bd, dst):
+                        raise ConfigError(f"{where}.backup_dir: {bd} overlaps the destination {dst}")
+                    cmd += ["--backup-dir", bd]
+
+                cmd += extra
+                jobs.append(Job(set_name, d["name"], item["label"], src, dst, cmd, problems))
+    return jobs
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_list(cfg: Dict[str, Any]) -> int:
+    defaults = cfg.get("defaults") or {}
+    for name, s in cfg["sets"].items():
+        state = "" if s.get("enabled", True) is not False else "  [disabled]"
+        mode = s.get("mode", defaults.get("mode", "copy"))
+        dests = [s["dest"]] if "dest" in s else s.get("dests", [])
+        dests = [d if isinstance(d, str) else d.get("name") or d.get("remote") for d in dests]
+        items = s.get("items")
+        n = f"{len(items)} item(s)" if isinstance(items, list) else "whole source"
+        print(f"{name}{state}")
+        if s.get("description"):
+            print(f"    {s['description']}")
+        print(f"    {mode}: {s.get('source')} ({n}) -> {', '.join(dests)}")
+    return 0
+
+
+def cmd_plan(jobs: List[Job]) -> int:
+    for j in jobs:
+        print(f"# {j.title}")
+        for p in j.problems:
+            print(f"# !! {p}")
+        print(shlex.join(j.command))
+        print()
+    return 1 if any(j.problems for j in jobs) else 0
+
+
+def cmd_validate(jobs: List[Job]) -> int:
+    bad = [j for j in jobs if j.problems]
+    for j in bad:
+        for p in j.problems:
+            print(f"!! {j.title}: {p}")
+    print(f"{len(jobs)} job(s), {len(bad)} with problems")
+    return 1 if bad else 0
+
+
+def cmd_run(jobs: List[Job]) -> int:
+    if not shutil.which("rclone"):
+        print("rbackup: rclone not found on PATH", file=sys.stderr)
+        return 2
+    results: List[Tuple[Job, str]] = []
+    try:
+        for j in jobs:
+            print(f"\n==> {j.title}", flush=True)
+            if j.problems:
+                for p in j.problems:
+                    print(f"!! {p}", flush=True)
+                results.append((j, "SKIPPED"))
+                continue
+            rc = subprocess.run(j.command).returncode
+            results.append((j, "ok" if rc == 0 else f"FAILED (rclone exit {rc})"))
+    except KeyboardInterrupt:
+        print("\nrbackup: interrupted", file=sys.stderr)
+        results.append((jobs[len(results)], "INTERRUPTED"))
+
+    print("\n==> Summary")
+    for j, status in results:
+        print(f"  {status:<24} {j.title}")
+    for j in jobs[len(results):]:
+        print(f"  {'not run':<24} {j.title}")
+    failed = sum(1 for _, s in results if s != "ok") + (len(jobs) - len(results))
+    return 1 if failed else 0
+
+
+def main(argv: List[str]) -> int:
+    # Everything after a bare "--" goes to rclone untouched.
+    if "--" in argv:
+        i = argv.index("--")
+        argv, passthrough = argv[:i], argv[i + 1:]
+    else:
+        passthrough = []
+
+    p = argparse.ArgumentParser(
+        prog="rbackup",
+        description="Run rclone backups described by a YAML config.",
+        epilog="Unknown flags (e.g. --dry-run) are passed to rclone. "
+               "Put flags that take a value after '--'.",
+    )
+    p.add_argument("-c", "--config",
+                   default=os.environ.get("RBACKUP_CONFIG", DEFAULT_CONFIG),
+                   help=f"config file (default: $RBACKUP_CONFIG or {DEFAULT_CONFIG})")
+    p.add_argument("command", choices=["run", "plan", "validate", "list"])
+    p.add_argument("sets", nargs="*", help="sets to use (default: all enabled sets)")
+    args, unknown = p.parse_known_args(argv)
+
+    # argparse leaves set names that come after an unknown flag in `unknown`.
+    args.sets += [u for u in unknown if not u.startswith("-")]
+    extra = [u for u in unknown if u.startswith("-")] + passthrough
+
+    config_path = os.path.abspath(expand_local(args.config))
+    try:
+        cfg = load_config(config_path)
+        if args.command == "list":
+            return cmd_list(cfg)
+        jobs = build_jobs(cfg, os.path.dirname(config_path), args.sets, extra, datetime.datetime.now())
+    except ConfigError as e:
+        print(f"rbackup: {e}", file=sys.stderr)
+        return 2
+
+    if not jobs:
+        print("rbackup: nothing to do (no enabled sets selected)", file=sys.stderr)
+        return 0
+    return {"run": cmd_run, "plan": cmd_plan, "validate": cmd_validate}[args.command](jobs)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

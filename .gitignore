@@ -1,0 +1,7 @@
+# Each machine has its own config, created from config/config.example.yaml.
+# The filter file (config/filters.txt) is shared and stays tracked.
+config/*.yaml
+!config/config.example.yaml
+
+.DS_Store
+__pycache__/

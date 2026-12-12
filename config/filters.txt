@@ -1,0 +1,288 @@
+# =============================================================================
+#  rclone filter list: skip regenerable junk in a computer/home backup
+# =============================================================================
+#
+#  Usage:
+#    rclone sync ~ remote:backup/home \
+#        --filter-from rclone-backup-filter.txt \
+#        --exclude-if-present CACHEDIR.TAG \
+#        --dry-run -v
+#
+#  (--exclude-if-present CACHEDIR.TAG is optional but recommended. Cargo's
+#   target/, pytest, ruff and many other caches drop that marker file into
+#   their dirs, so this catches caches the patterns below don't name.)
+#
+#  How the rules work (from https://rclone.org/filtering/):
+#    - "- pattern" excludes, "+ pattern" includes. FIRST MATCH WINS, and
+#      anything that matches no rule is included.
+#    - A pattern WITHOUT a leading "/" matches at any depth, on whole path
+#      elements: "node_modules/**" hits ./node_modules and a/b/node_modules.
+#    - A pattern WITH a leading "/" is anchored to the root of the transfer
+#      (e.g. your home dir if you run `rclone sync ~ ...`).
+#    - "*" doesn't cross "/", "**" does. "dir/**" excludes the whole tree,
+#      and rclone won't even descend into it (fast on local disks).
+#    - Patterns are case-sensitive unless you pass --ignore-case.
+#    - Comments must be on their own line. There are no trailing comments,
+#      because anything after the pattern becomes part of it.
+#
+#  Check what the rules compile to:   rclone lsf ~ --filter-from FILE --dump filters
+#  See what would be skipped:         rclone sync ... --dry-run -vv 2>&1 | grep Excluded
+#
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+#  RE-INCLUDES go here, ABOVE the excludes, because first match wins.
+#  Example: keep your Claude config/skills but drop the rest of ~/.claude
+# -----------------------------------------------------------------------------
+# + /.claude/CLAUDE.md
+# + /.claude/settings.json
+# + /.claude/skills/**
+# + /.claude/agents/**
+# + /.claude/commands/**
+
+
+# -----------------------------------------------------------------------------
+#  Version control internals
+#  (Repos should live on a remote. Comment these out if you have local-only
+#   repos or unpushed branches you want backed up.)
+# -----------------------------------------------------------------------------
+- .git/**
+- .hg/**
+- .svn/**
+- .bzr/**
+- .jj/**
+
+
+# -----------------------------------------------------------------------------
+#  JavaScript / TypeScript
+# -----------------------------------------------------------------------------
+- node_modules/**
+- bower_components/**
+- jspm_packages/**
+- .next/**
+- .nuxt/**
+- .output/**
+- .svelte-kit/**
+- .astro/**
+- .docusaurus/**
+- .turbo/**
+- .parcel-cache/**
+- .vite/**
+- .angular/cache/**
+- .expo/**
+- .vercel/output/**
+- .nyc_output/**
+- .eslintcache
+- .stylelintcache
+- *.tsbuildinfo
+# package-manager stores / runtimes (all re-downloadable)
+- .npm/**
+- .pnpm-store/**
+- .local/share/pnpm/**
+- .yarn/cache/**
+- .yarn/unplugged/**
+- .yarn/berry/**
+- .nvm/**
+- .volta/tools/**
+- .bun/install/cache/**
+- .deno/**
+
+
+# -----------------------------------------------------------------------------
+#  Python
+# -----------------------------------------------------------------------------
+- .venv/**
+- venv/**
+- .virtualenvs/**
+- __pycache__/**
+- *.py[cod]
+- .tox/**
+- .nox/**
+- .pytest_cache/**
+- .mypy_cache/**
+- .ruff_cache/**
+- .pytype/**
+- .pyre/**
+- .hypothesis/**
+- .ipynb_checkpoints/**
+- *.egg-info/**
+- .eggs/**
+- .pixi/**
+- .pyenv/versions/**
+- .conda/pkgs/**
+- miniconda3/pkgs/**
+- anaconda3/pkgs/**
+- miniforge3/pkgs/**
+- .local/share/virtualenvs/**
+- .local/pipx/venvs/**
+- .local/share/pipx/venvs/**
+- .local/share/uv/**
+
+
+# -----------------------------------------------------------------------------
+#  Rust / Go / JVM / .NET / Ruby / Haskell / Dart / Elixir / others
+# -----------------------------------------------------------------------------
+- .cargo/registry/**
+- .cargo/git/**
+- .rustup/**
+- go/pkg/mod/**
+- .gradle/caches/**
+- .gradle/wrapper/dists/**
+- .gradle/daemon/**
+- .gradle/native/**
+- .m2/repository/**
+- .ivy2/cache/**
+- .sbt/boot/**
+- .konan/**
+- .nuget/packages/**
+- .gem/**
+- .rbenv/versions/**
+- .bundle/cache/**
+- .stack/**
+- .stack-work/**
+- .cabal/packages/**
+- dist-newstyle/**
+- .ghcup/**
+- .dart_tool/**
+- .pub-cache/**
+- .elixir_ls/**
+- .terraform/**
+- .terragrunt-cache/**
+- .serverless/**
+- .aws-sam/**
+- .sass-cache/**
+- .jekyll-cache/**
+- .cache/**
+
+
+# -----------------------------------------------------------------------------
+#  Editors, IDEs and AI coding tools
+#  (Project-level .vscode/ and .idea/ settings are kept on purpose.)
+# -----------------------------------------------------------------------------
+- .claude/**
+- .codex/**
+- .gemini/tmp/**
+- .vscode/extensions/**
+- .vscode-insiders/extensions/**
+- .vscode-server/**
+- .vscode-server-insiders/**
+- .cursor/extensions/**
+- .cursor-server/**
+- .windsurf/extensions/**
+- .windsurf-server/**
+- .local/share/JetBrains/**
+# editor swap/backup/lock files
+- *.swp
+- *.swo
+- *~
+- .#*
+- .~lock.*#
+
+
+# -----------------------------------------------------------------------------
+#  Browsers (whole profiles, including bookmarks, passwords and history.
+#  Comment out if you rely on the backup rather than browser sync.)
+# -----------------------------------------------------------------------------
+- .mozilla/**
+- .config/mozilla/**
+- snap/firefox/**
+- .var/app/org.mozilla.firefox/**
+- .config/google-chrome/**
+- .config/chromium/**
+- .config/BraveSoftware/**
+- .config/microsoft-edge/**
+- .config/vivaldi/**
+- snap/chromium/**
+
+
+# -----------------------------------------------------------------------------
+#  Electron / Chromium-based app caches inside ~/.config
+#  (Slack, Discord, VS Code, Teams, Obsidian, ... keeps their settings)
+# -----------------------------------------------------------------------------
+- .config/*/Cache/**
+- .config/*/Code Cache/**
+- .config/*/GPUCache/**
+- .config/*/DawnCache/**
+- .config/*/DawnGraphiteCache/**
+- .config/*/DawnWebGPUCache/**
+- .config/*/GrShaderCache/**
+- .config/*/ShaderCache/**
+- .config/*/CachedData/**
+- .config/*/CachedExtensionVSIXs/**
+- .config/*/Crashpad/**
+- .config/*/Service Worker/CacheStorage/**
+- .config/*/Partitions/*/Cache/**
+- .config/*/Partitions/*/Code Cache/**
+- .config/*/logs/**
+
+
+# -----------------------------------------------------------------------------
+#  Containers, VMs, local AI models (huge, re-downloadable)
+#  (~/.docker/config.json is kept; it may hold registry credentials)
+# -----------------------------------------------------------------------------
+- .local/share/containers/**
+- .local/share/docker/**
+- .docker/desktop/**
+- .minikube/**
+- .kube/cache/**
+- .vagrant.d/boxes/**
+- .vagrant/**
+- .ollama/models/**
+- .lmstudio/models/**
+
+
+# -----------------------------------------------------------------------------
+#  Linux desktop junk
+# -----------------------------------------------------------------------------
+- .local/share/Trash/**
+- .Trash-*/**
+- .thumbnails/**
+- .local/share/baloo/**
+- .local/share/tracker/**
+- .local/share/tracker3/**
+- .local/share/gvfs-metadata/**
+- .local/share/flatpak/**
+- .var/app/*/cache/**
+- .xsession-errors*
+- .local/share/Steam/steamapps/common/**
+- .local/share/Steam/steamapps/shadercache/**
+- .local/share/Steam/steamapps/downloading/**
+- .local/share/Steam/steamapps/temp/**
+
+
+# -----------------------------------------------------------------------------
+#  macOS / Windows junk (in case you back up shared drives too)
+# -----------------------------------------------------------------------------
+- .DS_Store
+- ._*
+- .Spotlight-V100/**
+- .fseventsd/**
+- .TemporaryItems/**
+- .DocumentRevisions-V100/**
+- .Trashes/**
+- .Trash/**
+- Thumbs.db
+- ehthumbs.db
+- desktop.ini
+- $RECYCLE.BIN/**
+- System Volume Information/**
+
+
+# -----------------------------------------------------------------------------
+#  OPTIONAL: generic build-output names. These are usually junk but the names
+#  are common enough to hit real data, so they're off by default.
+#  Uncomment the ones that fit your machine.
+# -----------------------------------------------------------------------------
+# - target/**
+# - build/**
+# - dist/**
+# - out/**
+# - coverage/**
+# - obj/**
+# - bin/Debug/**
+# - bin/Release/**
+# - vendor/bundle/**
+# - _build/**
+# - env/**
+# - *.log

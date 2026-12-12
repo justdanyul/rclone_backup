@@ -1,0 +1,44 @@
+# rbackup config: copy to config.yaml (install.sh does this on a fresh
+# clone) and edit it for this machine. config.yaml is git-ignored, so each
+# machine keeps its own.
+#
+# Full reference: README.md.
+#
+#   rbackup validate   check this file and that every source exists
+#   rbackup plan       print the rclone commands without running them
+
+version: 1
+
+defaults:
+  mode: copy                     # copy never deletes; sync mirrors the source
+  date_format: "%Y-%m-%d"        # used by {date} in backup_dir
+  flags: [--links, --progress]
+  filter_file: filters.txt       # shared filter list, relative to this file
+
+sets:
+  home:
+    description: Dotfiles and documents -> NAS
+    source: "~"                  # keep the quotes: a bare ~ is null in YAML
+    dest: nas:/backup/CHANGE-ME  # an rclone remote from `rclone listremotes`
+    items:
+      - Documents
+      - .ssh
+      - path: .config
+        excludes: ['*/Cache/**']
+
+  # Example: one folder to two destinations.
+  # photos:
+  #   source: ~/Pictures
+  #   dests:
+  #     - nas:/photos
+  #     - name: cloud
+  #       remote: "crypt-photo:"
+  #       flags_extra: [--fast-list]
+  #   flags: [--update, --progress]
+
+  # Example: mirror a folder, keeping deleted and overwritten files.
+  # projects:
+  #   source: ~/Projects
+  #   dest: nas:/backup/projects
+  #   mode: sync
+  #   backup_dir: nas:/backup/projects-deleted/{date}
