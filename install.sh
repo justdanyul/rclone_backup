@@ -1,6 +1,6 @@
 #!/bin/bash
 # Set up rbackup from this checkout:
-#   1. make sure uv is available (via mise if you have it, else Homebrew)
+#   1. make sure uv is available (set up through mise; otherwise it says what to install)
 #   2. create config/config.yaml from the example if there is none
 #   3. link rbackup into ~/.local/bin
 #   4. link this repo's config/ folder to ~/.config/rbackup
@@ -67,23 +67,37 @@ link() {
 if command -v rclone >/dev/null 2>&1; then
   say "rclone: $(rclone version | head -1)"
 else
-  warn "rclone isn't installed. Install it with: brew install rclone (then run rclone config)"
+  warn "rclone isn't installed. See https://rclone.org/install/ (then run rclone config)"
 fi
 
 # --- uv ----------------------------------------------------------------------
 if [ "$skip_uv" -eq 0 ]; then
+  uv_ok=0
   if uv --version >/dev/null 2>&1; then
     say "uv: $(uv --version)"
+    uv_ok=1
   elif command -v mise >/dev/null 2>&1; then
-    say "setting uv as a global mise tool (mise use -g uv@latest)"
-    mise use -g uv@latest
-    say "uv: $(mise exec -- uv --version)"
-  elif command -v brew >/dev/null 2>&1; then
-    say "installing uv with Homebrew"
-    brew install uv
-  else
-    warn "uv isn't installed, and neither mise nor Homebrew was found."
-    warn "Install uv yourself (https://docs.astral.sh/uv/) and rerun with --skip-uv."
+    # Prefer a uv that mise already has: it needs no download.
+    installed="$(mise latest --installed uv 2>/dev/null || true)"
+    if [ -n "$installed" ]; then
+      say "setting the installed uv $installed as mise's global uv (mise use -g uv@$installed)"
+      mise use -g "uv@$installed" && uv_ok=1
+    else
+      say "installing uv with mise (mise use -g uv@latest)"
+      mise use -g uv@latest && uv_ok=1
+    fi
+    [ "$uv_ok" -eq 1 ] || warn "mise couldn't set up uv (see its error above)"
+  fi
+  if [ "$uv_ok" -eq 0 ]; then
+    warn "uv is needed to run rbackup, and it couldn't be set up automatically."
+    if command -v mise >/dev/null 2>&1; then
+      warn "Install uv by hand, then rerun ./install.sh --skip-uv:"
+      warn "  https://docs.astral.sh/uv/getting-started/installation/"
+    else
+      warn "Install one of these by hand, then rerun ./install.sh:"
+      warn "  uv:   https://docs.astral.sh/uv/getting-started/installation/"
+      warn "  mise: https://mise.jdx.dev/getting-started.html (install.sh then sets up uv)"
+    fi
     exit 1
   fi
 fi

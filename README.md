@@ -31,8 +31,9 @@ cd ~/Repos/backup_tool
 `install.sh` is safe to run again. It:
 
 1. Checks that rclone is installed.
-2. Makes sure `uv` works. If it doesn't, the script runs `mise use -g uv@latest` when mise is
-   installed, and `brew install uv` otherwise.
+2. Makes sure `uv` works. If it doesn't and mise is installed, the script sets mise's global uv,
+   reusing a version mise already has before downloading the latest. Without mise, or if that
+   fails, it stops and says what to install by hand.
 3. Creates `config/config.yaml` from `config/config.example.yaml`, unless it already exists.
 4. Links `~/.local/bin/rbackup` to the script in the repo.
 5. Links `~/.config/rbackup` to the repo's `config/` folder, so edits to the config in the
@@ -276,8 +277,8 @@ caches, virtualenvs, build tools, browser profiles, container images and OS clut
 cron line that calls the full path, and log the output:
 
 ```cron
-0 2 * * * $HOME/.local/bin/rbackup run -- --progress=false >> $HOME/Library/Logs/rbackup.log 2>&1
+0 2 * * * $HOME/.local/bin/rbackup run -- --progress=false >> $HOME/.local/state/rbackup.log 2>&1
 ```
 
-Cron's PATH is minimal, so make sure `uv` and `rclone` are on it (for example
-`PATH=/opt/homebrew/bin:...` at the top of the crontab).
+Cron's PATH is minimal, so set a `PATH=` line at the top of the crontab that includes the
+folders holding `uv` and `rclone`. `dirname "$(command -v uv)"` shows where uv is.
