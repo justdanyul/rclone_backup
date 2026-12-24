@@ -215,12 +215,14 @@ def parse_items(s: Dict[str, Any], source: str, where: str) -> List[Dict[str, An
         path = req_str(it.get("path"), f"{w}.path")
         expanded = expand_local(path)
         if os.path.isabs(expanded):
+            if is_remote(source):
+                raise ConfigError(f"{w}.path: must be relative when the set's source is a remote ({path})")
             src, default_dest = os.path.normpath(expanded), os.path.basename(expanded.rstrip("/"))
         else:
             rel = posixpath.normpath(path)
             if rel.startswith(".."):
                 raise ConfigError(f"{w}.path: must not leave the set's source ({path})")
-            src, default_dest = os.path.join(source, rel), rel
+            src, default_dest = join(source, "" if rel == "." else rel), rel
         dest = it.get("dest", default_dest)
         if not isinstance(dest, str):
             raise ConfigError(f"{w}.dest: expected a string")
@@ -261,9 +263,8 @@ def build_jobs(cfg: Dict[str, Any], config_dir: str, selected: List[str],
 
         if "source" in s and s["source"] is None:
             raise ConfigError(f"{where}.source: is empty (YAML reads a bare ~ as null: write \"~\" in quotes)")
-        source = os.path.abspath(expand_local(req_str(s.get("source"), f"{where}.source")))
-        if is_remote(s["source"]):
-            raise ConfigError(f"{where}.source: must be a local path")
+        source = expand_dest(req_str(s.get("source"), f"{where}.source"))
+        source_is_remote = is_remote(source)
         dests = parse_dests(s, where)
         items = parse_items(s, source, where)
 
@@ -323,8 +324,9 @@ def build_jobs(cfg: Dict[str, Any], config_dir: str, selected: List[str],
                 dst = join(d["remote"], item["dest"])
                 src = item["src"]
                 problems = []
-                is_file = os.path.isfile(src)
-                if not os.path.exists(src):
+                # Remote sources aren't looked up, so their items are taken as folders.
+                is_file = not source_is_remote and os.path.isfile(src)
+                if not source_is_remote and not os.path.exists(src):
                     problems.append(f"source not found: {src}")
 
                 verb = "copyto" if is_file else mode

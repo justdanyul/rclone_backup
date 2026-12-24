@@ -67,7 +67,7 @@ rbackup [-c CONFIG] run      [SET ...] [rclone flags] [-- rclone flags]
 |------------|--------------|
 | `list`     | Lists the sets in the config |
 | `plan`     | Prints the exact rclone commands that `run` would execute |
-| `validate` | Checks the config, the filter files and that every source exists |
+| `validate` | Checks the config, the filter files and that every local source exists |
 | `run`      | Runs the backups, one rclone call per item and destination, then prints a summary |
 
 - With no set names, rbackup uses every set except those with `enabled: false`. A set you name
@@ -125,6 +125,21 @@ So `source: "~"`, `dest: nas:/backup` and item `Documents` give
 - Because each item is a separate call, `sync` can only delete inside that item's own
   destination folder, never anything next to it.
 
+### Remote sources
+
+`source` can be an rclone remote, for example to pull a cloud drive onto a local disk:
+
+```yaml
+sets:
+  dropbox:
+    source: "dropbox:"           # keep the quotes: trailing colon
+    dest: /mnt/backup/dropbox
+```
+
+- `validate` doesn't check that a remote source exists. rclone reports it when the set runs.
+- `items` must be relative paths to **folders**. rbackup can't tell a remote file from a
+  folder, so use `excludes` or a filter file to pick out single files.
+
 ### `defaults`
 
 | Key           | Default      | Meaning |
@@ -139,7 +154,7 @@ So `source: "~"`, `dest: nas:/backup` and item `Documents` give
 
 | Key               | Meaning |
 |-------------------|---------|
-| `source`          | Local folder that item paths are relative to. Required. Write a bare home folder as `"~"` with quotes, because YAML reads an unquoted `~` as empty. |
+| `source`          | Local folder or rclone remote (`"dropbox:"`, `nas:/photos`) that item paths are relative to. Required. See [Remote sources](#remote-sources). Write a bare home folder as `"~"` with quotes, because YAML reads an unquoted `~` as empty. |
 | `dest`            | One destination: an rclone remote path (`nas:/backup`, `crypt-photo:`) or a local path |
 | `dests`           | Several destinations instead of `dest`. Each entry is either a string or `{remote, name, flags_extra}`, where `flags_extra` applies to that destination only |
 | `items`           | List of files and folders under `source`. Each is a string or an item mapping (see below). Leave it out to back up the whole source |
